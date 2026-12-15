@@ -712,7 +712,7 @@ def create_architecture():
           font-size="15"
           font-weight="bold"
           letter-spacing="3">
-        MARSGUARD / CNN V2
+        MARSGUARD / CALIBRATED V2
     </text>
 
     <text x="35" y="65"
@@ -1022,7 +1022,7 @@ render_html("""
 
     <div>
         <span class="hero-tag">NASA AI4MARS</span>
-        <span class="hero-tag">CNN V2</span>
+        <span class="hero-tag">CALIBRATED V2</span>
         <span class="hero-tag">DEEP LEARNING</span>
     </div>
 
@@ -1215,10 +1215,24 @@ if classify and image is not None:
                 patch = processed.crop((xs[col], ys[row], xs[col+1], ys[row+1]))
                 patches.append(np.asarray(patch.resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32))
         scores = model.predict(np.stack(patches), batch_size=32, verbose=0)
+        # Compare each tile with a larger, centered context crop.
+        context = []
+        for row in range(ny):
+            for col in range(nx):
+                cx, cy = (xs[col]+xs[col+1])/2, (ys[row]+ys[row+1])/2
+                rx, ry = (xs[col+1]-xs[col])*0.75, (ys[row+1]-ys[row])*0.75
+                crop = processed.crop((max(0,int(cx-rx)), max(0,int(cy-ry)), min(w,int(np.ceil(cx+rx))), min(h,int(np.ceil(cy+ry)))))
+                context.append(np.asarray(crop.resize((128,128), Image.Resampling.BILINEAR), dtype=np.float32))
+        contextual = model.predict(np.stack(context), batch_size=32, verbose=0)
+        agreement = scores.argmax(axis=1) == contextual.argmax(axis=1)
+        scores = (scores + contextual) / 2
+        ordered = np.sort(scores, axis=1)
+        accepted = agreement & (ordered[:,-1] >= 0.70) & ((ordered[:,-1]-ordered[:,-2]) >= 0.20)
         winners = np.argmax(scores, axis=1)
         st.session_state.prediction = {
             "mean": scores.mean(axis=0).tolist(),
             "winners": winners.tolist(),
+            "accepted": accepted.tolist(),
             "grid": (ny, nx),
             "confidence": float(scores.max(axis=1).mean())
         }
@@ -1237,7 +1251,9 @@ with right:
         probabilities = np.array(result["mean"])
         winners = np.array(result["winners"])
         ny, nx = result["grid"]
-        shares = np.bincount(winners, minlength=len(class_names)) / len(winners)
+        accepted = np.array(result.get("accepted", [False]*len(winners)), dtype=bool)
+        coverage = float(accepted.mean())
+        shares = np.bincount(winners[accepted], minlength=len(class_names)) / len(winners)
 
         index = int(
             np.argmax(shares) if len(winners) > 1 else np.argmax(probabilities)
@@ -1250,12 +1266,16 @@ with right:
         )
 
         info = terrain_info[predicted]
+        if coverage < 0.60:
+            info = {"name": "Uncertain terrain", "description": "Too few patches meet the confidence and scale-agreement checks."}
+        elif shares.max() / coverage < 0.70:
+            info = {"name": "Mixed terrain", "description": "Accepted patches contain multiple predicted terrain types."}
 
         render_html(f"""
         <div class="result-card">
 
             <div class="eyebrow">
-                PREDOMINANT PREDICTED TERRAIN
+                TERRAIN ANALYSIS RESULT
             </div>
 
             <div class="result-name">
@@ -1286,7 +1306,7 @@ with right:
             },
 
             title={
-                "text": "Mean Patch Confidence",
+                "text": "Mean Model Score",
                 "font": {"size": 16}
             },
 
@@ -1336,8 +1356,10 @@ with right:
 
         # Class probability bars
 
-        st.markdown("**Mean Class Probabilities**")
-        st.caption(f"Analyzed {len(winners)} patches ({ny} × {nx}).")
+        st.markdown("**Mean Multi-scale Class Scores**")
+        st.caption(f"Analyzed {len(winners)} patches ({ny} × {nx}) at two scales.")
+        st.metric("Accepted patch coverage", f"{coverage:.1%}")
+        st.caption("Acceptance: score ≥ 70%, top-two margin ≥ 20 percentage points, and agreement across scales. These are heuristic thresholds, not validated safety guarantees.")
 
         for name, probability in sorted(
 
@@ -1399,14 +1421,19 @@ with right:
                 st.write(f"{terrain_info[name]['name']}: {share:.1%}")
                 st.progress(float(share))
             palette = np.array([[int(terrain_info[n]["color"][i:i+2], 16) for i in (1, 3, 5)] for n in class_names], dtype=np.uint8)
-            grid = palette[winners.reshape(ny, nx)]
+            st.write(f"Uncertain: {1-coverage:.1%}")
+            st.progress(float(1-coverage))
+            grid = palette[winners.reshape(ny, nx)].copy()
+            grid[~accepted.reshape(ny, nx)] = [128, 128, 128]
             overlay = Image.fromarray(grid).resize(image.size, Image.Resampling.NEAREST)
             st.image(Image.blend(image.convert("RGB"), overlay, 0.45), caption="Approximate patch-level terrain map", use_container_width=True)
-            st.caption("Distribution counts predicted patches, not verified pixel coverage. Sky, rover and unknown objects may be misclassified.")
+            st.caption("Gray = uncertain. Distribution counts patches, not verified pixel coverage. Sky, rover and unknown objects may still be misclassified.")
 
         if sample_label is not None:
 
-            if predicted == sample_label:
+            if coverage < 0.60 or info["name"] == "Mixed terrain":
+                st.warning("No single accepted sample prediction.")
+            elif predicted == sample_label:
 
                 st.success(
                     "Prediction matches the sample label."
@@ -1419,16 +1446,16 @@ with right:
                     + terrain_info[sample_label]["name"]
                 )
 
-        if confidence < 0.60:
+        if coverage < 0.60:
 
             st.warning(
-                "Low model confidence. "
+                "Low accepted patch coverage. "
                 "Try a clearer terrain patch."
             )
 
         st.caption(
-            "Mean patch confidence is an average of maximum softmax scores, "
-            "not a calibrated probability of correctness."
+            "Scores use temperature-scaled model outputs averaged across two crops, "
+            "not a guaranteed probability of correctness."
         )
 
     else:
@@ -1632,7 +1659,7 @@ with tab2:
 
     c.metric("Correct Predictions", "507/600")
 
-    d.metric("Test Loss", "0.4755")
+    d.metric("Calibration Temperature", "1.2154")
 
     a, b = st.columns(2)
 
@@ -2266,8 +2293,11 @@ with st.expander("Model Limitations"):
 
     - Not validated for autonomous rover navigation.
 
-    - Confidence scores are not calibrated
-      probabilities of correctness.
+    - Temperature scaling was fitted on validation patches; calibration on unfamiliar images is unverified.
+
+    - Multi-scale agreement and rejection thresholds are heuristics; unknown objects may still receive high scores.
+
+    - Reported test accuracy measures original single-patch classification, not the new multi-scale pipeline.
 
     """)
 
@@ -2295,7 +2325,7 @@ render_html("""
         color:#FFF4E6;
         font-size:13px;
     ">
-        NASA AI4MARS · TensorFlow · CNN V2
+        NASA AI4MARS · TensorFlow · Calibrated V2
     </p>
 
     <p style="
