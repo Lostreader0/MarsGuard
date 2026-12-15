@@ -1057,7 +1057,7 @@ for col, (value, label) in zip(cols, stats):
 # SESSION STATE
 # ==================================================
 
-if "prediction" not in st.session_state:
+if "prediction" not in st.session_state or (st.session_state.prediction is not None and not isinstance(st.session_state.prediction, dict)):
     st.session_state.prediction = None
 
 if "image_key" not in st.session_state:
@@ -1072,7 +1072,7 @@ section("01", "TERRAIN ANALYSIS")
 st.header("Analyze the Martian Surface")
 
 st.caption(
-    "Upload your own terrain patch or explore "
+    "Upload a terrain patch or full rover photograph, or explore "
     "held-out NASA test samples."
 )
 
@@ -1097,7 +1097,7 @@ with left:
     if source == "Upload Image":
 
         uploaded = st.file_uploader(
-            "Upload a Martian terrain patch",
+            "Upload a Martian terrain image",
             type=["jpg", "jpeg", "png"]
         )
 
@@ -1195,33 +1195,33 @@ if classify and image is not None:
 
     with st.spinner("Analyzing Martian terrain..."):
 
-        processed = ImageOps.grayscale(image)
-
-        processed = processed.convert("RGB")
-
-        processed = processed.resize(
-            (128, 128),
-            Image.Resampling.BILINEAR
-        )
-
-        arr = np.array(
-            processed,
-            dtype=np.float32
-        )
-
-        arr = np.expand_dims(arr, axis=0)
-
-        # Rescaling is inside the trained CNN.
-        # Do not divide by 255 again.
-
-        probabilities = model.predict(
-            arr,
-            verbose=0
-        )[0]
-
-        st.session_state.prediction = (
-            probabilities.tolist()
-        )
+        # Preserve native patch scale for full rover photographs.
+        processed = ImageOps.grayscale(image).convert("RGB")
+        w, h = processed.size
+        if min(w, h) < 128:
+            scale = 128 / min(w, h)
+            processed = processed.resize((round(w * scale), round(h * scale)), Image.Resampling.BILINEAR)
+        w, h = processed.size
+        # Bound inference cost for unusually large uploads.
+        if max(w, h) > 2048:
+            processed.thumbnail((2048, 2048), Image.Resampling.BILINEAR)
+        w, h = processed.size
+        nx, ny = max(1, round(w / 128)), max(1, round(h / 128))
+        xs = np.linspace(0, w, nx + 1, dtype=int)
+        ys = np.linspace(0, h, ny + 1, dtype=int)
+        patches = []
+        for row in range(ny):
+            for col in range(nx):
+                patch = processed.crop((xs[col], ys[row], xs[col+1], ys[row+1]))
+                patches.append(np.asarray(patch.resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32))
+        scores = model.predict(np.stack(patches), batch_size=32, verbose=0)
+        winners = np.argmax(scores, axis=1)
+        st.session_state.prediction = {
+            "mean": scores.mean(axis=0).tolist(),
+            "winners": winners.tolist(),
+            "grid": (ny, nx),
+            "confidence": float(scores.max(axis=1).mean())
+        }
 
 # ==================================================
 # ANALYSIS OUTPUT
@@ -1233,18 +1233,20 @@ with right:
 
     if st.session_state.prediction is not None:
 
-        probabilities = np.array(
-            st.session_state.prediction
-        )
+        result = st.session_state.prediction
+        probabilities = np.array(result["mean"])
+        winners = np.array(result["winners"])
+        ny, nx = result["grid"]
+        shares = np.bincount(winners, minlength=len(class_names)) / len(winners)
 
         index = int(
-            np.argmax(probabilities)
+            np.argmax(shares) if len(winners) > 1 else np.argmax(probabilities)
         )
 
         predicted = class_names[index]
 
         confidence = float(
-            probabilities[index]
+            result["confidence"]
         )
 
         info = terrain_info[predicted]
@@ -1253,7 +1255,7 @@ with right:
         <div class="result-card">
 
             <div class="eyebrow">
-                PREDICTED TERRAIN
+                PREDOMINANT PREDICTED TERRAIN
             </div>
 
             <div class="result-name">
@@ -1284,7 +1286,7 @@ with right:
             },
 
             title={
-                "text": "Model Confidence",
+                "text": "Mean Patch Confidence",
                 "font": {"size": 16}
             },
 
@@ -1334,7 +1336,8 @@ with right:
 
         # Class probability bars
 
-        st.markdown("**Class Probabilities**")
+        st.markdown("**Mean Class Probabilities**")
+        st.caption(f"Analyzed {len(winners)} patches ({ny} × {nx}).")
 
         for name, probability in sorted(
 
@@ -1390,6 +1393,17 @@ with right:
             </div>
             """)
 
+        if len(winners) > 1:
+            st.markdown("**Predicted Terrain Distribution**")
+            for name, share in zip(class_names, shares):
+                st.write(f"{terrain_info[name]['name']}: {share:.1%}")
+                st.progress(float(share))
+            palette = np.array([[int(terrain_info[n]["color"][i:i+2], 16) for i in (1, 3, 5)] for n in class_names], dtype=np.uint8)
+            grid = palette[winners.reshape(ny, nx)]
+            overlay = Image.fromarray(grid).resize(image.size, Image.Resampling.NEAREST)
+            st.image(Image.blend(image.convert("RGB"), overlay, 0.45), caption="Approximate patch-level terrain map", use_container_width=True)
+            st.caption("Distribution counts predicted patches, not verified pixel coverage. Sky, rover and unknown objects may be misclassified.")
+
         if sample_label is not None:
 
             if predicted == sample_label:
@@ -1413,7 +1427,7 @@ with right:
             )
 
         st.caption(
-            "Confidence is a softmax score, "
+            "Mean patch confidence is an average of maximum softmax scores, "
             "not a calibrated probability of correctness."
         )
 
@@ -1565,7 +1579,7 @@ with tab1:
         (
             "01",
             "Preprocessing",
-            "Resize to 128 x 128 and "
+            "Split large images into patches, resize to 128 x 128 and "
             "normalize pixel intensities."
         ),
 
@@ -2243,7 +2257,7 @@ with st.expander("Model Limitations"):
     - Designed for predominantly single-class
       Martian terrain patches.
 
-    - Not designed to segment entire rover landscapes.
+    - Full-image analysis uses approximate patch classification, not pixel-level segmentation.
 
     - Performance on arbitrary images is not established.
 
